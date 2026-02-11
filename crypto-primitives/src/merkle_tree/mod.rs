@@ -119,6 +119,103 @@ pub trait Config {
     type LeafHash: CRHScheme<Input = Self::Leaf, Output = Self::LeafDigest>;
     /// 2 inner digest -> inner digest
     type TwoToOneHash: TwoToOneCRHScheme<Output = Self::InnerDigest>;
+
+    /// Compute leaf digests from raw leaves.
+    ///
+    /// Override this method to provide optimized batch leaf hashing.
+    /// The default implementation hashes per-element using `LeafHash::evaluate`.
+    fn build_leaf_digests<L: AsRef<Self::Leaf> + Send + Sync>(
+        leaf_hash_param: &LeafParam<Self>,
+        leaves: &[L],
+    ) -> Result<Vec<Self::LeafDigest>, Error>
+    where
+        Self: Sized,
+    {
+        cfg_into_iter!(leaves)
+            .map(|input| Self::LeafHash::evaluate(leaf_hash_param, input.as_ref()))
+            .collect::<Result<Vec<_>, _>>()
+    }
+
+    /// Build the non-leaf nodes of a Merkle tree from leaf digests.
+    /// Returns the non-leaf nodes in level order (root first, bottom layer last).
+    ///
+    /// Override this method to provide optimized batch hashing (e.g. SIMD).
+    /// The default implementation hashes per-element using `TwoToOneHash`.
+    fn build_non_leaf_nodes(
+        _leaf_hash_param: &LeafParam<Self>,
+        two_to_one_hash_param: &TwoToOneParam<Self>,
+        leaf_digests: &[Self::LeafDigest],
+    ) -> Result<Vec<Self::InnerDigest>, Error>
+    where
+        Self: Sized,
+    {
+        let leaf_nodes_size = leaf_digests.len();
+        let non_leaf_nodes_size = leaf_nodes_size - 1;
+        let tree_height = tree_height(leaf_nodes_size);
+
+        let hash_of_empty: Self::InnerDigest = Self::InnerDigest::default();
+        let mut non_leaf_nodes: Vec<Self::InnerDigest> = cfg_into_iter!(0..non_leaf_nodes_size)
+            .map(|_| hash_of_empty.clone())
+            .collect();
+
+        // Compute the starting indices for each non-leaf level of the tree
+        let mut index = 0;
+        let mut level_indices = Vec::with_capacity(tree_height - 1);
+        for _ in 0..(tree_height - 1) {
+            level_indices.push(index);
+            index = left_child(index);
+        }
+
+        // compute the hash values for the non-leaf bottom layer
+        {
+            let start_index = level_indices.pop().unwrap();
+            let upper_bound = left_child(start_index);
+
+            cfg_iter_mut!(non_leaf_nodes[start_index..upper_bound])
+                .enumerate()
+                .try_for_each(|(i, n)| {
+                    let current_index = i + start_index;
+                    let left_leaf_index = left_child(current_index) - upper_bound;
+                    let right_leaf_index = right_child(current_index) - upper_bound;
+
+                    *n = Self::TwoToOneHash::evaluate(
+                        two_to_one_hash_param,
+                        Self::LeafInnerDigestConverter::convert(
+                            leaf_digests[left_leaf_index].clone(),
+                        )?,
+                        Self::LeafInnerDigestConverter::convert(
+                            leaf_digests[right_leaf_index].clone(),
+                        )?,
+                    )?;
+                    Ok::<(), Error>(())
+                })?;
+        }
+
+        // compute the hash values for nodes in every other layer in the tree
+        level_indices.reverse();
+        for &start_index in &level_indices {
+            let upper_bound = left_child(start_index);
+
+            let (nodes_at_level, nodes_at_prev_level) =
+                non_leaf_nodes[..].split_at_mut(upper_bound);
+            cfg_iter_mut!(nodes_at_level[start_index..])
+                .enumerate()
+                .try_for_each(|(i, n)| {
+                    let current_index = i + start_index;
+                    let left_leaf_index = left_child(current_index) - upper_bound;
+                    let right_leaf_index = right_child(current_index) - upper_bound;
+
+                    *n = Self::TwoToOneHash::compress(
+                        two_to_one_hash_param,
+                        nodes_at_prev_level[left_leaf_index].clone(),
+                        nodes_at_prev_level[right_leaf_index].clone(),
+                    )?;
+                    Ok::<_, Error>(())
+                })?;
+        }
+
+        Ok(non_leaf_nodes)
+    }
 }
 
 pub type TwoToOneParam<P> = <<P as Config>::TwoToOneHash as TwoToOneCRHScheme>::Parameters;
@@ -408,15 +505,14 @@ impl<P: Config> MerkleTree<P> {
     }
 
     /// Returns a new merkle tree. `leaves.len()` should be power of two.
-    pub fn new<L: AsRef<P::Leaf> + Send>(
+    pub fn new<L: AsRef<P::Leaf> + Send + Sync>(
         leaf_hash_param: &LeafParam<P>,
         two_to_one_hash_param: &TwoToOneParam<P>,
         #[cfg(not(feature = "parallel"))] leaves: impl IntoIterator<Item = L>,
         #[cfg(feature = "parallel")] leaves: impl IntoParallelIterator<Item = L>,
     ) -> Result<Self, crate::Error> {
-        let leaf_digests: Vec<_> = cfg_into_iter!(leaves)
-            .map(|input| P::LeafHash::evaluate(leaf_hash_param, input.as_ref()))
-            .collect::<Result<Vec<_>, _>>()?;
+        let leaves_vec: Vec<L> = cfg_into_iter!(leaves).collect();
+        let leaf_digests = P::build_leaf_digests(leaf_hash_param, &leaves_vec)?;
 
         Self::new_with_leaf_digest(leaf_hash_param, two_to_one_hash_param, leaf_digests)
     }
@@ -431,88 +527,15 @@ impl<P: Config> MerkleTree<P> {
             leaf_nodes_size.is_power_of_two() && leaf_nodes_size > 1,
             "`leaves.len() should be power of two and greater than one"
         );
-        let non_leaf_nodes_size = leaf_nodes_size - 1;
 
         let tree_height = tree_height(leaf_nodes_size);
 
-        let hash_of_empty: P::InnerDigest = P::InnerDigest::default();
+        let non_leaf_nodes = P::build_non_leaf_nodes(
+            leaf_hash_param,
+            two_to_one_hash_param,
+            &leaf_digests,
+        )?;
 
-        // initialize the merkle tree as array of nodes in level order
-        let mut non_leaf_nodes: Vec<P::InnerDigest> = cfg_into_iter!(0..non_leaf_nodes_size)
-            .map(|_| hash_of_empty.clone())
-            .collect();
-
-        // Compute the starting indices for each non-leaf level of the tree
-        let mut index = 0;
-        let mut level_indices = Vec::with_capacity(tree_height - 1);
-        for _ in 0..(tree_height - 1) {
-            level_indices.push(index);
-            index = left_child(index);
-        }
-
-        // compute the hash values for the non-leaf bottom layer
-        {
-            let start_index = level_indices.pop().unwrap();
-            let upper_bound = left_child(start_index);
-
-            cfg_iter_mut!(non_leaf_nodes[start_index..upper_bound])
-                .enumerate()
-                .try_for_each(|(i, n)| {
-                    // `left_child(current_index)` and `right_child(current_index) returns the position of
-                    // leaf in the whole tree (represented as a list in level order). We need to shift it
-                    // by `-upper_bound` to get the index in `leaf_nodes` list.
-
-                    // similarly, we need to rescale i by start_index
-                    // to get the index outside the slice and in the level-ordered list of nodes
-
-                    let current_index = i + start_index;
-                    let left_leaf_index = left_child(current_index) - upper_bound;
-                    let right_leaf_index = right_child(current_index) - upper_bound;
-
-                    *n = P::TwoToOneHash::evaluate(
-                        two_to_one_hash_param,
-                        P::LeafInnerDigestConverter::convert(
-                            leaf_digests[left_leaf_index].clone(),
-                        )?,
-                        P::LeafInnerDigestConverter::convert(
-                            leaf_digests[right_leaf_index].clone(),
-                        )?,
-                    )?;
-                    Ok::<(), crate::Error>(())
-                })?;
-        }
-
-        // compute the hash values for nodes in every other layer in the tree
-        level_indices.reverse();
-        for &start_index in &level_indices {
-            // The layer beginning `start_index` ends at `upper_bound` (exclusive).
-            let upper_bound = left_child(start_index);
-
-            let (nodes_at_level, nodes_at_prev_level) =
-                non_leaf_nodes[..].split_at_mut(upper_bound);
-            // Iterate over the nodes at the current level, and compute the hash of each node
-            cfg_iter_mut!(nodes_at_level[start_index..])
-                .enumerate()
-                .try_for_each(|(i, n)| {
-                    // `left_child(current_index)` and `right_child(current_index) returns the position of
-                    // leaf in the whole tree (represented as a list in level order). We need to shift it
-                    // by `-upper_bound` to get the index in `leaf_nodes` list.
-
-                    // similarly, we need to rescale i by start_index
-                    // to get the index outside the slice and in the level-ordered list of nodes
-                    let current_index = i + start_index;
-                    let left_leaf_index = left_child(current_index) - upper_bound;
-                    let right_leaf_index = right_child(current_index) - upper_bound;
-
-                    // need for unwrap as Box<Error> does not implement trait Send
-                    *n = P::TwoToOneHash::compress(
-                        two_to_one_hash_param,
-                        nodes_at_prev_level[left_leaf_index].clone(),
-                        nodes_at_prev_level[right_leaf_index].clone(),
-                    )?;
-                    Ok::<_, crate::Error>(())
-                })?;
-        }
         Ok(MerkleTree {
             leaf_nodes: leaf_digests,
             non_leaf_nodes,
